@@ -1,0 +1,56 @@
+diff --git a/src/lib/offer-eligibility.ts b/src/lib/offer-eligibility.ts
+index 4c2a1f8..9d3b7e2 100644
+--- a/src/lib/offer-eligibility.ts
++++ b/src/lib/offer-eligibility.ts
+@@ -1,32 +1,48 @@
+-import { db } from "../db/connection.js";
+-import type { Offer, Member } from "../models/index.js";
++import { db } from "../db/connection.js";
++import type { Offer, Member, RedemptionHistory } from "../models/index.js";
++import { logger } from "../logger.js";
++
++export interface EligibilityResult {
++  eligible: boolean;
++  reason: string;
++  remainingRedemptions: number;
++}
+
+ /**
+- * Check if a member is eligible to redeem an offer.
+- * Returns true if the member can redeem, false otherwise.
++ * Check if a member is eligible to redeem an offer, with detailed reasoning.
+  */
+-export async function checkEligibility(
++export async function checkEligibility(
+   offer: Offer,
+   member: Member,
+-  options?: { skipExpiry?: boolean },
+-): Promise<boolean> {
+-  if (!options?.skipExpiry && offer.expiryDate < new Date()) {
+-    return false;
++  redemptionHistory: RedemptionHistory,
++  options: { skipExpiry?: boolean; maxRedemptions?: number } = {},
++): Promise<EligibilityResult> {
++  const { skipExpiry = false, maxRedemptions = offer.maxRedemptionsPerMember } = options;
++
++  if (!skipExpiry && offer.expiryDate < new Date()) {
++    logger.debug({ offerId: offer.id, memberId: member.id }, "Offer expired");
++    return { eligible: false, reason: "Offer has expired", remainingRedemptions: 0 };
+   }
+
+-  const redemptionCount = await db.query(
+-    `SELECT COUNT(*) FROM redemptions WHERE offer_id = $1 AND member_id = $2`,
+-    [offer.id, member.id],
+-  );
++  const used = redemptionHistory.countForOffer(offer.id);
++  const remaining = Math.max(0, maxRedemptions - used);
+
+-  const count = parseInt(redemptionCount.rows[0].count, 10);
+-  return count < offer.maxRedemptionsPerMember;
++  if (remaining === 0) {
++    logger.debug({ offerId: offer.id, memberId: member.id, used }, "Redemption limit reached");
++    return { eligible: false, reason: "Redemption limit reached", remainingRedemptions: 0 };
++  }
++
++  return { eligible: true, reason: "Eligible", remainingRedemptions: remaining };
+ }

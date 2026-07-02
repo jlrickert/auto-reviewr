@@ -15,7 +15,6 @@ import json
 import logging
 import os
 import queue
-import subprocess
 import threading
 import time
 from collections import deque
@@ -27,13 +26,17 @@ from typing import Any, Optional, Sequence
 from urllib.parse import urlsplit
 
 from pr_review_agent import (
-    DEFAULT_RULES,
+    build_github_pr_review_body,
+    GitHubAPIError,
     OllamaConfig,
-    ReviewEngine,
+    PullRequest,
+    Review,
     ReviewOptions,
-    load_github_pr,
+    load_github_pr_from_api,
     render_markdown,
     review_pull_request,
+    sha256_text,
+    upsert_github_pr_review_from_api,
 )
 
 
@@ -43,6 +46,8 @@ DEFAULT_REPO = "jlrickert/auto-reviewr"
 DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024
 DEFAULT_GITHUB_TIMEOUT = 30.0
 DEFAULT_MAX_FINDINGS = 10
+GITHUB_REVIEW_POST_ATTEMPTS = 3
+GITHUB_REVIEW_POST_RETRY_SECONDS = 180
 MAX_DELIVERY_IDS = 1000
 PULL_REQUEST_ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
 
@@ -76,8 +81,8 @@ class WebhookConfig:
     max_body_bytes: int
     github_timeout: float
     max_findings: int
-    use_llm: bool
     ollama_config: OllamaConfig
+    github_env: dict[str, str]
 
 
 class GitHubWebhookServer(ThreadingHTTPServer):
@@ -92,7 +97,6 @@ class GitHubWebhookServer(ThreadingHTTPServer):
     ) -> None:
         super().__init__(server_address, request_handler_class)
         self.config = config
-        self.engine = ReviewEngine(DEFAULT_RULES)
         self.jobs: queue.Queue[Optional[ReviewJob]] = queue.Queue()
         self.stop_event = threading.Event()
         self.worker = threading.Thread(target=self.run_worker, name="github-webhook-review-worker", daemon=True)
@@ -137,7 +141,9 @@ class GitHubWebhookServer(ThreadingHTTPServer):
             "recentDeliveryCount": recent_delivery_count,
             "reviewDraftPrs": self.config.review_draft_prs,
             "allowUnsigned": self.config.allow_unsigned,
-            "useLlm": self.config.use_llm,
+            "useLlm": True,
+            "llmRequired": True,
+            "reviewMode": "llm_only",
             "uptimeSeconds": int(time.time() - self.started_at),
             "stats": stats,
         }
@@ -163,24 +169,41 @@ class GitHubWebhookServer(ThreadingHTTPServer):
             job.sender_login,
         )
         try:
-            pr = load_github_pr(job.pull_number, job.repo, timeout=self.config.github_timeout)
+            pr = load_github_pr_from_api(
+                job.pull_number,
+                job.repo,
+                timeout=self.config.github_timeout,
+                env=self.config.github_env,
+            )
             review = review_pull_request(
                 pr,
-                engine=self.engine,
                 options=ReviewOptions(
-                    use_llm=self.config.use_llm,
-                    ollama_config=self.config.ollama_config if self.config.use_llm else None,
+                    use_llm=True,
+                    use_rules=False,
+                    ollama_config=self.config.ollama_config,
                 ),
             )
+            llm_failure = llm_review_failure_reason(review)
+            if llm_failure:
+                self.increment("failed")
+                logging.error(
+                    "review job failed delivery=%s repo=%s pr=%s llm_error=%s",
+                    job.delivery_id,
+                    job.repo,
+                    job.pull_number,
+                    llm_failure,
+                )
+                return
             markdown = render_markdown(review, max_findings=self.config.max_findings)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as exc:
+            provenance = build_review_provenance(job, pr, review)
+        except GitHubAPIError as exc:
             self.increment("failed")
             logging.error(
-                "review job failed delivery=%s repo=%s pr=%s error=%s",
+                "review job failed delivery=%s repo=%s pr=%s github_api_error=%s",
                 job.delivery_id,
                 job.repo,
                 job.pull_number,
-                github_error_message(exc),
+                exc,
             )
             return
         except Exception:
@@ -188,20 +211,44 @@ class GitHubWebhookServer(ThreadingHTTPServer):
             logging.exception("review job failed delivery=%s repo=%s pr=%s", job.delivery_id, job.repo, job.pull_number)
             return
 
+        review_body = build_github_pr_review_body(
+            markdown,
+            metadata=provenance,
+            provenance=provenance,
+        )
+        try:
+            posted_review = post_github_review_with_retries(self, job, review_body)
+        except GitHubAPIError as exc:
+            self.increment("failed")
+            logging.error(
+                "review job failed delivery=%s repo=%s pr=%s review_post_error=%s",
+                job.delivery_id,
+                job.repo,
+                job.pull_number,
+                exc,
+            )
+            return
+        except Exception:
+            self.increment("failed")
+            logging.exception(
+                "review job failed delivery=%s repo=%s pr=%s during review post",
+                job.delivery_id,
+                job.repo,
+                job.pull_number,
+            )
+            return
+
         self.increment("completed")
         logging.info(
-            "review job completed delivery=%s repo=%s pr=%s findings=%s",
+            "review job completed delivery=%s repo=%s pr=%s review_id=%s findings=%s",
             job.delivery_id,
             job.repo,
             job.pull_number,
+            posted_review.get("id") if isinstance(posted_review, dict) else None,
             review.counts_by_severity,
         )
         print(
-            "\n"
-            f"===== PR Review delivery={job.delivery_id} repo={job.repo} pr={job.pull_number} "
-            f"action={job.action} head={short_sha(job.head_sha)} =====\n"
-            f"{markdown}"
-            "===== End PR Review =====\n",
+            format_webhook_review_output(job, pr, markdown, provenance=provenance, posted_review=posted_review),
             flush=True,
         )
 
@@ -517,7 +564,6 @@ def build_config(args: argparse.Namespace) -> WebhookConfig:
             maximum=100,
         )
     )
-    use_llm = bool(args.llm) or bool_from_string(env.get("REVIEW_USE_LLM"), default=False)
     ollama_config = OllamaConfig.from_mapping(env)
 
     return WebhookConfig(
@@ -530,8 +576,8 @@ def build_config(args: argparse.Namespace) -> WebhookConfig:
         max_body_bytes=args.max_body_bytes,
         github_timeout=args.github_timeout,
         max_findings=max_findings,
-        use_llm=use_llm,
         ollama_config=ollama_config,
+        github_env=env,
     )
 
 
@@ -557,14 +603,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--github-timeout",
         type=float,
         default=DEFAULT_GITHUB_TIMEOUT,
-        help=f"Timeout in seconds for GitHub CLI calls. Default: {DEFAULT_GITHUB_TIMEOUT}.",
+        help=f"Timeout in seconds for GitHub API calls. Default: {DEFAULT_GITHUB_TIMEOUT}.",
     )
     parser.add_argument(
         "--max-findings",
         type=int,
-        help="Maximum findings to render in logged reviews. Defaults to REVIEW_MAX_INLINE_COMMENTS or 10.",
+        help="Maximum findings to render in GitHub reviews and logged debug output. Defaults to REVIEW_MAX_INLINE_COMMENTS or 10.",
     )
-    parser.add_argument("--llm", action="store_true", help="Run Ollama LLM review for accepted pull request deliveries.")
     return parser
 
 
@@ -579,29 +624,168 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         parser.error("--max-findings must be positive")
 
 
-def github_error_message(exc: Exception) -> str:
-    if isinstance(exc, subprocess.CalledProcessError):
-        stderr = decode_process_output(exc.stderr).strip()
-        if stderr:
-            return f"GitHub CLI failed: {stderr}"
-        return f"GitHub CLI exited with status {exc.returncode}."
-    if isinstance(exc, subprocess.TimeoutExpired):
-        return f"GitHub CLI timed out after {exc.timeout} seconds."
-    if isinstance(exc, json.JSONDecodeError):
-        return "GitHub CLI returned invalid JSON metadata."
-    return f"Failed to run GitHub CLI: {exc}"
-
-
-def decode_process_output(value: object) -> str:
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    if isinstance(value, str):
-        return value
-    return ""
-
-
 def short_sha(value: str) -> str:
     return value[:12] if value else ""
+
+
+def llm_review_failure_reason(review: Review) -> Optional[str]:
+    llm_metadata = review.metadata.get("llm")
+    if not isinstance(llm_metadata, dict):
+        return "LLM review did not run."
+    if llm_metadata.get("enabled") is not True:
+        return "LLM review was not enabled."
+    if review.warnings:
+        return "LLM review produced warnings: " + "; ".join(review.warnings)
+
+    warning_count = llm_metadata.get("warnings")
+    if isinstance(warning_count, bool):
+        warning_count = 0
+    if isinstance(warning_count, int) and warning_count > 0:
+        return f"LLM review reported {warning_count} warning(s)."
+    return None
+
+
+def build_review_provenance(job: ReviewJob, pr: PullRequest, review: Review) -> dict[str, object]:
+    llm_metadata = review.metadata.get("llm")
+    if not isinstance(llm_metadata, dict):
+        llm_metadata = {}
+
+    provenance: dict[str, object] = {
+        "deliveryId": job.delivery_id,
+        "repo": job.repo,
+        "pullNumber": job.pull_number,
+        "action": job.action,
+        "sender": job.sender_login,
+        "headSha": job.head_sha,
+        "filesChanged": len(pr.files),
+        "rawPrDiffSha256": sha256_text(pr.raw_diff),
+    }
+
+    for source_key, target_key in (
+        ("provider", "provider"),
+        ("model", "model"),
+        ("chunks", "llmChunks"),
+        ("estimatedPromptTokens", "estimatedPromptTokens"),
+        ("llmDiffSha256", "llmDiffSha256"),
+        ("llmChunkSha256", "llmChunkSha256"),
+    ):
+        value = llm_metadata.get(source_key)
+        if value is not None:
+            provenance[target_key] = value
+
+    return provenance
+
+
+def post_github_review_with_retries(
+    server: GitHubWebhookServer,
+    job: ReviewJob,
+    body: str,
+) -> dict[str, object]:
+    last_error: Optional[GitHubAPIError] = None
+    for attempt in range(1, GITHUB_REVIEW_POST_ATTEMPTS + 1):
+        try:
+            return upsert_github_pr_review_from_api(
+                job.repo,
+                job.pull_number,
+                commit_id=job.head_sha,
+                body=body,
+                timeout=server.config.github_timeout,
+                env=server.config.github_env,
+            )
+        except GitHubAPIError as exc:
+            last_error = exc
+            if attempt >= GITHUB_REVIEW_POST_ATTEMPTS:
+                break
+            logging.warning(
+                "review post failed delivery=%s repo=%s pr=%s attempt=%s/%s error=%s",
+                job.delivery_id,
+                job.repo,
+                job.pull_number,
+                attempt,
+                GITHUB_REVIEW_POST_ATTEMPTS,
+                exc,
+            )
+            time.sleep(GITHUB_REVIEW_POST_RETRY_SECONDS)
+
+    assert last_error is not None
+    raise last_error
+
+
+def format_webhook_review_output(
+    job: ReviewJob,
+    pr: PullRequest,
+    markdown: str,
+    *,
+    provenance: Optional[dict[str, object]] = None,
+    posted_review: Optional[dict[str, object]] = None,
+) -> str:
+    context = (
+        f"delivery={job.delivery_id} repo={job.repo} pr={job.pull_number} "
+        f"action={job.action} head={short_sha(job.head_sha)}"
+    )
+    raw_diff = pr.raw_diff if pr.raw_diff.strip() else "(no unified diff returned)\n"
+    if not raw_diff.endswith("\n"):
+        raw_diff += "\n"
+    if not markdown.endswith("\n"):
+        markdown += "\n"
+    posted_output = format_posted_review_output(context, provenance, posted_review)
+
+    return (
+        "\n"
+        f"===== PR Diff {context} =====\n"
+        f"{raw_diff}"
+        "===== End PR Diff =====\n"
+        f"===== PR Review {context} =====\n"
+        f"{markdown}"
+        "===== End PR Review =====\n"
+        f"{posted_output}"
+    )
+
+
+def format_posted_review_output(
+    context: str,
+    provenance: Optional[dict[str, object]],
+    posted_review: Optional[dict[str, object]],
+) -> str:
+    if provenance is None and posted_review is None:
+        return ""
+
+    title = "PR Review Posted" if posted_review is not None else "PR Review Provenance"
+    lines = [f"===== {title} {context} ====="]
+    if provenance is not None:
+        lines.extend(
+            [
+                f"Model: {text_value(provenance.get('model')) or 'unknown'}",
+                f"Provider: {text_value(provenance.get('provider')) or 'unknown'}",
+                f"LLM chunks: {provenance.get('llmChunks', 'unknown')}",
+                f"Estimated prompt tokens: {provenance.get('estimatedPromptTokens', 'unknown')}",
+                f"LLM diff SHA-256: {text_value(provenance.get('llmDiffSha256')) or 'unknown'}",
+                f"Raw PR diff SHA-256: {text_value(provenance.get('rawPrDiffSha256')) or 'unknown'}",
+            ]
+        )
+
+    if posted_review is not None:
+        lines.append(f"GitHub review id: {posted_review.get('id', 'unknown')}")
+        lines.append(f"GitHub review URL: {github_review_url(posted_review) or 'unknown'}")
+
+    lines.append(f"===== End {title} =====")
+    return "\n".join(lines) + "\n"
+
+
+def github_review_url(posted_review: dict[str, object]) -> str:
+    html_url = text_value(posted_review.get("html_url"))
+    if html_url:
+        return html_url
+
+    links = posted_review.get("_links")
+    if isinstance(links, dict):
+        html = links.get("html")
+        if isinstance(html, dict):
+            href = text_value(html.get("href"))
+            if href:
+                return href
+
+    return text_value(posted_review.get("url"))
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -619,12 +803,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     server = GitHubWebhookServer((config.host, config.port), GitHubWebhookHandler, config=config)
     host, port = server.server_address[:2]
     logging.info(
-        "serving pr-review-agent webhook on http://%s:%s allowed_repos=%s allow_unsigned=%s use_llm=%s",
+        "serving pr-review-agent webhook on http://%s:%s allowed_repos=%s allow_unsigned=%s review_mode=llm_only model=%s",
         host,
         port,
         ",".join(sorted(config.allowed_repos)),
         config.allow_unsigned,
-        config.use_llm,
+        config.ollama_config.model,
     )
 
     try:
