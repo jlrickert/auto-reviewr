@@ -16,7 +16,8 @@ comment. The intended local development loop is:
    provenance.
 
 The review comment intentionally includes model/provenance proof but does not
-embed raw diffs. Raw diffs are kept in local stdout debug output.
+embed raw diffs. Raw diffs are kept in local stdout debug output after
+successful posts. Worker failure metadata is kept in `logs/pr-review-agent.log`.
 
 ## Components
 
@@ -64,6 +65,8 @@ Requests to the ngrok root path are not valid webhook requests.
 - Enqueues accepted pull request work as `ReviewJob`.
 - Runs one worker thread that fetches the PR, performs LLM review, and posts the
   GitHub review.
+- Writes stderr logs and repo-local rotating metadata logs to
+  `logs/pr-review-agent.log`.
 
 The listener also exposes:
 
@@ -268,6 +271,23 @@ stdout:
 
 The job is marked completed only after the GitHub review post succeeds.
 
+## Local Failure Logs
+
+At startup, the server creates `logs/` when needed and writes rotating local
+logs to:
+
+```text
+logs/pr-review-agent.log
+```
+
+Worker failure logs are metadata-only. LLM failure entries include delivery,
+repo, PR number, model, chunk count, estimated prompt tokens, warning count, and
+available diff hashes. They must not include raw PR diffs, prompts, raw LLM
+responses, or GitHub tokens.
+
+The log is a local troubleshooting aid, not a durable queue, remote log sink, or
+complete audit archive.
+
 ## Posting And Rerun Behavior
 
 GitHub receives `COMMENT` reviews only.
@@ -289,7 +309,8 @@ completed stdout block is printed.
 ## Failure Handling
 
 The webhook request can still return `202 Accepted` while later worker
-processing fails. Worker failures are logged and counted in health stats.
+processing fails. Worker failures are logged to repo-local metadata logs and
+counted in health stats.
 
 Common failure classes:
 
@@ -325,7 +346,7 @@ In scope:
 - Pull request summary reviews.
 - GitHub `COMMENT` review creation/update.
 - Visible model/provenance metadata.
-- Local stdout audit trail.
+- Local stdout audit trail and repo-local metadata failure log.
 - Ollama-backed LLM review for webhook jobs.
 
 Out of scope for the current architecture:

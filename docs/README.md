@@ -14,6 +14,8 @@ come with it.
 - [ADR 0002: Webhook-Only Architecture](adr/0002-webhook-only-architecture.md)
 - [ADR 0003: LLM Review And Provenance](adr/0003-llm-review-and-provenance.md)
 - [ADR 0004: Local Qwen Model Choice](adr/0004-local-qwen-model-choice.md)
+- [ADR 0005: Structured JSON And Thinking Mode](adr/0005-structured-json-and-thinking-mode.md)
+- [ADR 0006: Local Failure Logging](adr/0006-local-failure-logging.md)
 
 ## Current Public Surfaces
 
@@ -29,5 +31,5 @@ The documented target surface is intentionally small:
   findings cap. There is no separate `MAX_RENDERED_FINDINGS` environment
   variable in the current implementation.
 - GitHub `COMMENT` review create/update, keyed by the hidden agent marker.
-- Hidden structured metadata, visible review provenance, and local stdout audit
-  output.
+- Hidden structured metadata, visible review provenance, local stdout audit
+  output, and repo-local metadata failure logs.
