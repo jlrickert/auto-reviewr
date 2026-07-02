@@ -7,8 +7,8 @@ set -euo pipefail
 #   ./apply_pr_dummy_example_patches.sh
 #
 # applies examples/04-readme.diff. Against the fixtures from
-# ./apply_pr_dummy_fixtures.sh, that default diff produces exactly one
-# deterministic review finding: docs.link-target.
+# ./apply_pr_dummy_fixtures.sh, that default diff produces exactly one local
+# fixture issue: README.md links to docs/environment-setup.md, which is absent.
 #
 # Pass explicit patch paths to apply a different set:
 #   ./apply_pr_dummy_example_patches.sh examples/01-user-search.diff
@@ -38,7 +38,7 @@ require_tools() {
     die "git is required to clone, commit, and push the PR branch."
   fi
   if ! command -v python3 >/dev/null 2>&1; then
-    die "python3 is required to verify the default example finding count."
+    die "python3 is required to verify the default example fixture issue count."
   fi
 }
 
@@ -82,18 +82,50 @@ resolve_patch() {
   die "Patch not found: $patch_path"
 }
 
-review_finding_count() {
+fixture_issue_count() {
   local diff_path="$1"
-  PYTHONPATH="$SCRIPT_DIR" python3 - "$diff_path" <<'PY'
+  python3 - "$diff_path" <<'PY'
+import os
+import posixpath
+import re
 import sys
-from pathlib import Path
+from pathlib import PurePosixPath
 
-from pr_review_agent import DEFAULT_RULES, ReviewEngine, load_diff_file
+diff_path = sys.argv[1]
+link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+changed_paths = set()
+added_links = []
+current_path = ""
 
-review = ReviewEngine(DEFAULT_RULES).review(load_diff_file(Path(sys.argv[1])))
-for finding in review.findings:
-    print(f"{finding.rule_id} {finding.location}", file=sys.stderr)
-print(len(review.findings))
+with open(diff_path, "r", encoding="utf-8") as handle:
+    for raw_line in handle:
+        line = raw_line.rstrip("\n")
+        if line.startswith("diff --git "):
+            parts = line.split()
+            current_path = parts[3][2:] if len(parts) >= 4 and parts[3].startswith("b/") else ""
+            if current_path:
+                changed_paths.add(current_path)
+            continue
+        if line.startswith("+++ "):
+            path = line[4:].strip()
+            current_path = "" if path == "/dev/null" else path.removeprefix("b/")
+            if current_path:
+                changed_paths.add(current_path)
+            continue
+        if not current_path.endswith(".md") or not line.startswith("+") or line.startswith("+++"):
+            continue
+        for target in link_re.findall(line[1:]):
+            if target.startswith(("http://", "https://", "#", "mailto:")):
+                continue
+            base = str(PurePosixPath(current_path).parent)
+            normalized = posixpath.normpath(posixpath.join("" if base == "." else base, target))
+            if normalized in changed_paths or os.path.exists(normalized):
+                continue
+            added_links.append((current_path, target, normalized))
+
+for source, target, normalized in added_links:
+    print(f"missing-doc-link {source} -> {target} ({normalized})", file=sys.stderr)
+print(len(added_links))
 PY
 }
 
@@ -167,10 +199,10 @@ review_diff="$workdir/review.diff"
 git diff "origin/$BASE_BRANCH"...HEAD >"$review_diff"
 
 if [[ -n "$expected_findings" ]]; then
-  echo "Verifying deterministic review finding count is $expected_findings"
-  finding_count="$(review_finding_count "$review_diff")"
+  echo "Verifying local fixture issue count is $expected_findings"
+  finding_count="$(fixture_issue_count "$review_diff")"
   if [[ "$finding_count" != "$expected_findings" ]]; then
-    echo "Expected $expected_findings finding(s), got $finding_count." >&2
+    echo "Expected $expected_findings fixture issue(s), got $finding_count." >&2
     exit 1
   fi
 fi
@@ -184,4 +216,4 @@ gh pr create \
   --base "$BASE_BRANCH" \
   --head "$branch" \
   --title "$title" \
-  --body "Applies example patch(es): ${patch_names}. Default patch is expected to produce one deterministic review finding."
+  --body "Applies example patch(es): ${patch_names}. Default patch is expected to produce one local README fixture issue."
