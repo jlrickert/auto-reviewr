@@ -13,7 +13,7 @@ WORKDIR /app
 
 RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin app
 
-COPY pr_review_agent.py pr_review_server.py server.py ./
+COPY pr_review_agent.py server.py SPEC.md README.md .env.example ./
 COPY examples ./examples
 
 USER app

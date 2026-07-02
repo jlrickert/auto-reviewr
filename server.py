@@ -608,7 +608,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-findings",
         type=int,
-        help="Maximum findings to render in GitHub reviews and logged debug output. Defaults to REVIEW_MAX_INLINE_COMMENTS or 10.",
+        help="Maximum findings to render in GitHub reviews and stdout audit output. Defaults to REVIEW_MAX_INLINE_COMMENTS or 10.",
     )
     return parser
 
