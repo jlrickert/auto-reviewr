@@ -18,11 +18,13 @@ import queue
 import threading
 import time
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Optional
 from urllib.parse import urlsplit
 
 from pr_review_agent import (
@@ -46,10 +48,15 @@ DEFAULT_REPO = "jlrickert/auto-reviewr"
 DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024
 DEFAULT_GITHUB_TIMEOUT = 30.0
 DEFAULT_MAX_FINDINGS = 10
+DEFAULT_LOG_PATH = Path(__file__).resolve().parent / "logs" / "pr-review-agent.log"
+DEFAULT_LOG_MAX_BYTES = 1_048_576
+DEFAULT_LOG_BACKUP_COUNT = 5
 GITHUB_REVIEW_POST_ATTEMPTS = 3
 GITHUB_REVIEW_POST_RETRY_SECONDS = 180
 MAX_DELIVERY_IDS = 1000
 PULL_REQUEST_ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
+LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
+PR_REVIEW_AGENT_LOG_HANDLER = "_pr_review_agent_log_handler"
 
 
 class RequestError(Exception):
@@ -186,12 +193,24 @@ class GitHubWebhookServer(ThreadingHTTPServer):
             llm_failure = llm_review_failure_reason(review)
             if llm_failure:
                 self.increment("failed")
+                failure_metadata = build_llm_failure_log_metadata(job, pr, review, self.config.ollama_config)
                 logging.error(
-                    "review job failed delivery=%s repo=%s pr=%s llm_error=%s",
+                    (
+                        "review job failed delivery=%s repo=%s pr=%s llm_error=%s "
+                        "model=%s llm_chunks=%s estimated_prompt_tokens=%s warning_count=%s "
+                        "llm_diff_sha256=%s llm_chunk_sha256=%s raw_pr_diff_sha256=%s"
+                    ),
                     job.delivery_id,
                     job.repo,
                     job.pull_number,
                     llm_failure,
+                    failure_metadata["model"],
+                    failure_metadata["llm_chunks"],
+                    failure_metadata["estimated_prompt_tokens"],
+                    failure_metadata["warning_count"],
+                    failure_metadata["llm_diff_sha256"],
+                    failure_metadata["llm_chunk_sha256"],
+                    failure_metadata["raw_pr_diff_sha256"],
                 )
                 return
             markdown = render_markdown(review, max_findings=self.config.max_findings)
@@ -628,6 +647,42 @@ def short_sha(value: str) -> str:
     return value[:12] if value else ""
 
 
+def configure_logging(
+    *,
+    log_path: Path = DEFAULT_LOG_PATH,
+    level: int = logging.INFO,
+    max_bytes: int = DEFAULT_LOG_MAX_BYTES,
+    backup_count: int = DEFAULT_LOG_BACKUP_COUNT,
+) -> Path:
+    resolved_log_path = log_path.expanduser().resolve()
+    resolved_log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(level)
+    for handler in list(root_logger.handlers):
+        root_logger.removeHandler(handler)
+        if getattr(handler, PR_REVIEW_AGENT_LOG_HANDLER, False):
+            handler.close()
+
+    formatter = logging.Formatter(LOG_FORMAT)
+    stderr_handler = logging.StreamHandler()
+    stderr_handler.setFormatter(formatter)
+    setattr(stderr_handler, PR_REVIEW_AGENT_LOG_HANDLER, True)
+
+    file_handler = RotatingFileHandler(
+        resolved_log_path,
+        maxBytes=max_bytes,
+        backupCount=backup_count,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+    setattr(file_handler, PR_REVIEW_AGENT_LOG_HANDLER, True)
+
+    root_logger.addHandler(stderr_handler)
+    root_logger.addHandler(file_handler)
+    return resolved_log_path
+
+
 def llm_review_failure_reason(review: Review) -> Optional[str]:
     llm_metadata = review.metadata.get("llm")
     if not isinstance(llm_metadata, dict):
@@ -635,7 +690,7 @@ def llm_review_failure_reason(review: Review) -> Optional[str]:
     if llm_metadata.get("enabled") is not True:
         return "LLM review was not enabled."
     if review.warnings:
-        return "LLM review produced warnings: " + "; ".join(review.warnings)
+        return "LLM review produced warnings."
 
     warning_count = llm_metadata.get("warnings")
     if isinstance(warning_count, bool):
@@ -674,6 +729,51 @@ def build_review_provenance(job: ReviewJob, pr: PullRequest, review: Review) -> 
             provenance[target_key] = value
 
     return provenance
+
+
+def build_llm_failure_log_metadata(
+    job: ReviewJob,
+    pr: PullRequest,
+    review: Review,
+    ollama_config: OllamaConfig,
+) -> dict[str, str]:
+    llm_metadata = review.metadata.get("llm")
+    if not isinstance(llm_metadata, dict):
+        llm_metadata = {}
+    provenance = build_review_provenance(job, pr, review)
+    model = text_value(provenance.get("model")) or ollama_config.model
+
+    return {
+        "model": log_value(model),
+        "llm_chunks": log_value(provenance.get("llmChunks")),
+        "estimated_prompt_tokens": log_value(provenance.get("estimatedPromptTokens")),
+        "warning_count": log_value(llm_warning_count(review, llm_metadata)),
+        "llm_diff_sha256": log_value(provenance.get("llmDiffSha256")),
+        "llm_chunk_sha256": log_value(provenance.get("llmChunkSha256")),
+        "raw_pr_diff_sha256": log_value(provenance.get("rawPrDiffSha256")),
+    }
+
+
+def llm_warning_count(review: Review, llm_metadata: dict[str, object]) -> int:
+    metadata_count = llm_metadata.get("warnings")
+    if isinstance(metadata_count, bool):
+        metadata_count = None
+    if isinstance(metadata_count, int):
+        return max(metadata_count, len(review.warnings))
+    return len(review.warnings)
+
+
+def log_value(value: object) -> str:
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        values = [log_value(item) for item in value]
+        return ",".join(item for item in values if item != "unknown") or "unknown"
+    return "unknown"
 
 
 def post_github_review_with_retries(
@@ -798,17 +898,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    log_path = configure_logging()
 
     server = GitHubWebhookServer((config.host, config.port), GitHubWebhookHandler, config=config)
     host, port = server.server_address[:2]
     logging.info(
-        "serving pr-review-agent webhook on http://%s:%s allowed_repos=%s allow_unsigned=%s review_mode=llm_only model=%s",
+        (
+            "serving pr-review-agent webhook on http://%s:%s allowed_repos=%s "
+            "allow_unsigned=%s review_mode=llm_only model=%s log_path=%s"
+        ),
         host,
         port,
         ",".join(sorted(config.allowed_repos)),
         config.allow_unsigned,
         config.ollama_config.model,
+        log_path,
     )
 
     try:
