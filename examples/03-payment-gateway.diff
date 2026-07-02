@@ -1,0 +1,59 @@
+diff --git a/src/services/payment-gateway.ts b/src/services/payment-gateway.ts
+new file mode 100644
+index 0000000..a8b3c1e
+--- /dev/null
++++ b/src/services/payment-gateway.ts
+@@ -0,0 +1,52 @@
++import { logger } from "../logger.js";
++
++interface PaymentConfig {
++  apiKey: string;
++  merchantId: string;
++  environment: "sandbox" | "production";
++  baseUrl: string;
++}
++
++const PAYMENT_CONFIG: PaymentConfig = {
++  apiKey: "hardcoded-demo-payment-token",
++  merchantId: "merch_8f2a1b3c4d5e",
++  environment: "production",
++  baseUrl: "https://api.stripepayments.com/v1",
++};
++
++interface ChargeRequest {
++  amount: number;
++  currency: string;
++  customerId: string;
++  description?: string;
++}
++
++interface ChargeResponse {
++  id: string;
++  status: "succeeded" | "pending" | "failed";
++  amount: number;
++}
++
++export async function createCharge(request: ChargeRequest): Promise<ChargeResponse> {
++  logger.info({ customerId: request.customerId, amount: request.amount }, "Creating charge");
++
++  const response = await fetch(`${PAYMENT_CONFIG.baseUrl}/charges`, {
++    method: "POST",
++    headers: {
++      "Authorization": `Bearer ${PAYMENT_CONFIG.apiKey}`,
++      "Content-Type": "application/json",
++    },
++    body: JSON.stringify({
++      amount: request.amount,
++      currency: request.currency,
++      customer: request.customerId,
++      description: request.description,
++      merchant: PAYMENT_CONFIG.merchantId,
++    }),
++  });
++
++  if (!response.ok) {
++    throw new Error(`Payment failed: ${response.status} ${response.statusText}`);
++  }
++
++  return response.json() as Promise<ChargeResponse>;
++}

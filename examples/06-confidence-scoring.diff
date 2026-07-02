@@ -1,0 +1,67 @@
+diff --git a/src/db/schema/observations.ts b/src/db/schema/observations.ts
+index 1a2b3c4..5d6e7f8 100644
+--- a/src/db/schema/observations.ts
++++ b/src/db/schema/observations.ts
+@@ -1,4 +1,4 @@
+-import { pgTable, uuid, text, timestamp, jsonb, index } from "drizzle-orm/pg-core";
++import { pgTable, uuid, text, timestamp, jsonb, index, real } from "drizzle-orm/pg-core";
+
+ export const observations = pgTable(
+   "observations",
+@@ -7,6 +7,7 @@ export const observations = pgTable(
+     domain: text("domain").notNull(),
+     pattern: text("pattern").notNull(),
+     description: text("description").notNull(),
++    confidence: real("confidence").notNull(),
+     sourceTraceIds: jsonb("source_trace_ids").notNull().$type<string[]>().default([]),
+     metadata: jsonb("metadata").$type<Record<string, unknown>>(),
+     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+diff --git a/src/tools/write-observation.ts b/src/tools/write-observation.ts
+index 9a8b7c6..3d2e1f0 100644
+--- a/src/tools/write-observation.ts
++++ b/src/tools/write-observation.ts
+@@ -8,6 +8,7 @@ const inputSchema = z.object({
+   domain: z.string().describe("Category of the observation"),
+   pattern: z.string().describe("Short identifier for the pattern"),
+   description: z.string().describe("Detailed description of the pattern"),
++  confidence: z.number().min(0).max(1).describe("Confidence score between 0 and 1"),
+   sourceTraceIds: z.array(z.string()).describe("Honeycomb trace IDs"),
+ });
+
+diff --git a/src/tools/search-observations.ts b/src/tools/search-observations.ts
+index 4c5d6e7..8f9a0b1 100644
+--- a/src/tools/search-observations.ts
++++ b/src/tools/search-observations.ts
+@@ -5,6 +5,7 @@ const inputSchema = z.object({
+   domain: z.string().optional(),
+   patternKeyword: z.string().optional(),
+   limit: z.number().optional().default(50),
++  minConfidence: z.number().min(0).max(1).optional().describe("Filter out observations below this confidence threshold"),
+ });
+
+ export const factorySearchObservations: Tool = {
+@@ -18,6 +19,9 @@ export const factorySearchObservations: Tool = {
+         if (query.domain) conditions.push(eq(observations.domain, query.domain));
+         if (query.patternKeyword) conditions.push(ilike(observations.pattern, `%${query.patternKeyword}%`));
+
++        // Only return high-confidence observations
++        if (query.minConfidence) conditions.push(gte(observations.confidence, query.minConfidence));
++
+         const results = await db
+           .select()
+           .from(observations)
+diff --git a/src/factory/compound-agent.ts b/src/factory/compound-agent.ts
+index 2b3c4d5..6e7f8a9 100644
+--- a/src/factory/compound-agent.ts
++++ b/src/factory/compound-agent.ts
+@@ -15,7 +15,9 @@ export async function extractObservations(traceData: TraceData): Promise<Observa
+
+   // Parse and store observations
+   for (const obs of parsed.observations) {
+-    await createObservation({
++    // Only store observations the model is confident about
++    if (obs.confidence < 0.7) continue;
++    await createObservation({
+       domain: obs.domain,
+       pattern: obs.pattern,
+       description: obs.description,
